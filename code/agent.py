@@ -1,7 +1,6 @@
 """Orchestrates tools → candidates → allocator → optional LLM text."""
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from allocator import Candidate, allocate, meets_secondary
@@ -11,12 +10,19 @@ from tools import Dataset, Request
 
 def _num(row: dict, *keys: str) -> float | None:
     for k in keys:
-        if k in row and row[k] is not None:
+        if k in row and row[k] is not None and row[k] != "":
             try:
                 return float(row[k])
             except (TypeError, ValueError):
                 continue
     return None
+
+
+def _first_id(row: dict, *keys: str) -> str:
+    for k in keys:
+        if k in row and row[k] is not None and str(row[k]).strip():
+            return str(row[k]).strip()
+    return ""
 
 
 def build_candidates(ds: Dataset, req: Request) -> tuple[list[Candidate], list[str]]:
@@ -25,21 +31,34 @@ def build_candidates(ds: Dataset, req: Request) -> tuple[list[Candidate], list[s
     scopes = ds.eligible_scopes(req.case_id)
     candidates: list[Candidate] = []
 
-    # Soft constraints from free-text (validated by llm.py)
     constraints = extract_constraints(req.question)
     per_unit = constraints.get("per_unit_values") or {}
+    if req.outcome_value_usd is not None:
+        # uniform unit value from request CSV
+        per_unit = dict(per_unit)
+        per_unit.setdefault("__default__", req.outcome_value_usd)
 
     for scope in scopes:
-        scope_id = str(scope.get("scope_id") or scope.get("id") or "")
-        max_spend = _num(scope, "max_spend_usd", "max_spend", "spend_cap") or req.remaining_budget_usd
+        scope_id = _first_id(scope, "scope_id", "id")
+        max_spend = (
+            _num(scope, "max_spend_usd", "max_spend", "spend_cap", "remaining_cap_usd")
+            or req.remaining_budget_usd
+        )
 
         deliveries = ds.get_delivery(scope_id=scope_id, as_of=req.as_of)
         if not deliveries:
-            # Still create a placeholder so metrics surface "unavailable"
+            # try without scope filter if schema links differently
+            deliveries = [
+                d
+                for d in ds.get_delivery(as_of=req.as_of)
+                if str(d.get("scope_id") or "") == scope_id
+            ]
+
+        if not deliveries:
             candidates.append(
                 Candidate(
                     ad_variant_id="unknown",
-                    scope_id=scope_id,
+                    scope_id=scope_id or "unknown",
                     primary_name=req.primary_metric,
                     primary_value=None,
                     primary_status="unavailable",
@@ -55,71 +74,138 @@ def build_candidates(ds: Dataset, req: Request) -> tuple[list[Candidate], list[s
             continue
 
         for d in deliveries:
-            ad_id = str(d.get("ad_id") or d.get("ad_variant_id") or "unknown")
-            delivery_id = str(d.get("delivery_id") or d.get("id") or "")
-            spend = _num(d, "spend_usd", "spend", "cost") or 0.0
+            ad_id = _first_id(d, "ad_id", "ad_variant_id")
+            delivery_id = _first_id(d, "delivery_id", "id")
+            spend = _num(d, "spend_usd", "spend", "cost", "amount_usd") or 0.0
             if delivery_id:
                 evidence.append(f"delivery:{delivery_id}")
 
-            outcomes = ds.get_outcomes(as_of=req.as_of, delivery_id=delivery_id or None)
-            secondary_rows = ds.get_secondary(as_of=req.as_of, delivery_id=delivery_id or None)
+            outcomes = ds.get_outcomes(
+                as_of=req.as_of, delivery_id=delivery_id or None
+            )
+            if not outcomes and ad_id:
+                outcomes = ds.get_outcomes(
+                    as_of=req.as_of, ad_id=ad_id, scope_id=scope_id or None
+                )
 
-            # Primary: cost per outcome (default) or net value when per-unit known
+            secondary_rows = ds.get_secondary(
+                as_of=req.as_of,
+                delivery_id=delivery_id or None,
+                metric_name=req.secondary_metric or None,
+            )
+            if not secondary_rows and ad_id:
+                secondary_rows = ds.get_secondary(
+                    as_of=req.as_of,
+                    ad_id=ad_id,
+                    scope_id=scope_id or None,
+                    metric_name=req.secondary_metric or None,
+                )
+
             confirmed_outcomes = 0.0
             primary_status = "unavailable"
             for o in outcomes:
-                c = _num(o, "confirmed_outcomes", "outcomes", "conversions", "fulfilled_orders")
+                c = _num(
+                    o,
+                    "confirmed_outcomes",
+                    "outcomes",
+                    "conversions",
+                    "fulfilled_orders",
+                    "success_count",
+                    "qualified_count",
+                    "count",
+                    "n_outcomes",
+                )
                 if c is not None:
                     confirmed_outcomes += c
                     primary_status = "confirmed"
-                    oid = o.get("report_id") or o.get("id")
+                    oid = _first_id(o, "report_id", "outcome_report_id", "id")
                     if oid:
                         evidence.append(f"outcome:{oid}")
 
+            # Pending if spend exists but outcomes not settled
+            if primary_status == "unavailable" and spend > 0:
+                primary_status = "pending"
+
             primary_value: float | None = None
             primary_name = req.primary_metric or "cost_per_outcome"
-            if "net" in primary_name.lower() and ad_id in per_unit and confirmed_outcomes:
-                primary_value = per_unit[ad_id] * confirmed_outcomes - spend
-                primary_name = "net_value"
-            elif confirmed_outcomes > 0:
-                primary_value = spend / confirmed_outcomes
+            unit_val = per_unit.get(ad_id, per_unit.get("__default__"))
+
+            if primary_name in ("net_value",) or (
+                unit_val is not None and "net" in primary_name.lower()
+            ):
+                if confirmed_outcomes > 0 and unit_val is not None:
+                    primary_value = float(unit_val) * confirmed_outcomes - spend
+                    if req.incentive_cost_usd:
+                        primary_value -= float(req.incentive_cost_usd) * confirmed_outcomes
+                    primary_name = "net_value"
+                    primary_status = "confirmed"
+            elif primary_name in ("max_confirmed_outcomes", "confirmed_outcomes"):
+                if primary_status == "confirmed":
+                    primary_value = confirmed_outcomes
+            else:
+                # default cost_per_outcome
                 primary_name = "cost_per_outcome"
-            elif spend > 0 and confirmed_outcomes == 0:
-                primary_status = "pending" if outcomes else "unavailable"
+                if confirmed_outcomes > 0:
+                    primary_value = spend / confirmed_outcomes
+                    primary_status = "confirmed"
 
             # Secondary rate
             sec_val: float | None = None
             sec_status = "unavailable"
             for s in secondary_rows:
-                # Prefer rate if present; else count / denominator
-                rate = _num(s, "rate", "value", "uninstall_rate", "return_rate")
+                rate = _num(
+                    s,
+                    "rate",
+                    "rate_pct",
+                    "value",
+                    "pct",
+                    "uninstall_rate",
+                    "return_rate",
+                    "rejection_rate",
+                )
                 if rate is not None:
-                    # Heuristic: values > 1 are already percent
-                    sec_val = rate if rate > 1 else rate * 100
+                    # if clearly a fraction, scale to percent
+                    sec_val = rate * 100.0 if 0 <= rate <= 1 else rate
                     sec_status = "confirmed"
                 else:
-                    num = _num(s, "numerator", "uninstalls", "returns")
-                    den = _num(s, "denominator", "installs", "orders", "reviewed")
+                    num = _num(
+                        s,
+                        "numerator",
+                        "uninstalls",
+                        "returns",
+                        "rejections",
+                        "failures",
+                        "count",
+                    )
+                    den = _num(
+                        s,
+                        "denominator",
+                        "installs",
+                        "orders",
+                        "reviewed",
+                        "reviewed_count",
+                        "cohort_size",
+                        "n",
+                    )
                     if num is not None and den:
                         sec_val = 100.0 * num / den
                         sec_status = "confirmed"
-                sid = s.get("report_id") or s.get("id")
+                sid = _first_id(s, "report_id", "secondary_report_id", "id")
                 if sid:
                     evidence.append(f"secondary:{sid}")
 
             meets = meets_secondary(sec_val, req.secondary_operator, req.secondary_limit)
 
-            # Ad-level caps
-            ad_cap = max_spend
+            ad_cap = float(max_spend)
             for lim in ds.get_ad_limits(ad_id):
-                cap = _num(lim, "max_spend_usd", "max_spend")
+                cap = _num(lim, "max_spend_usd", "max_spend", "cap_usd")
                 if cap is not None:
                     ad_cap = min(ad_cap, cap)
 
             candidates.append(
                 Candidate(
-                    ad_variant_id=ad_id,
-                    scope_id=scope_id,
+                    ad_variant_id=ad_id or "unknown",
+                    scope_id=scope_id or "unknown",
                     primary_name=primary_name,
                     primary_value=primary_value,
                     primary_status=primary_status,
@@ -129,7 +215,7 @@ def build_candidates(ds: Dataset, req: Request) -> tuple[list[Candidate], list[s
                     secondary_operator=req.secondary_operator,
                     secondary_limit=req.secondary_limit,
                     meets_limit=meets,
-                    max_spend=float(ad_cap),
+                    max_spend=ad_cap,
                     evidence_ids=[e for e in evidence if e],
                 )
             )
@@ -138,45 +224,65 @@ def build_candidates(ds: Dataset, req: Request) -> tuple[list[Candidate], list[s
 
 
 def build_comparisons(ds: Dataset, req: Request) -> list[dict]:
-    tests = ds.get_ab_tests(as_of=req.as_of)
+    tests = ds.get_ab_tests(as_of=req.as_of, campaign_id=req.campaign_id)
     out = []
-    for t in tests[:5]:
+    seen = set()
+    for t in tests:
+        cid = t.get("comparison_id") or t.get("test_id") or t.get("id")
+        if cid in seen:
+            continue
+        seen.add(cid)
+        arms = []
+        for k in ("arm_a", "arm_b", "control_arm", "treatment_arm"):
+            if t.get(k):
+                arms.append(str(t[k]))
         out.append(
             {
                 "status": "analyzed",
-                "comparison_id": t.get("comparison_id") or t.get("test_id") or t.get("id"),
-                "arms": [t.get("arm_a"), t.get("arm_b")] if t.get("arm_a") else [],
+                "comparison_id": cid,
+                "arms": arms,
                 "varied": [t.get("varied") or t.get("hypothesis") or "creative difference"],
-                "held_fixed": [t.get("held_fixed") or "audience, placement, offer"],
-                "finding": t.get("finding") or t.get("result_summary") or "Completed comparison available by cutoff.",
+                "held_fixed": [
+                    t.get("held_fixed")
+                    or t.get("controls")
+                    or "audience, placement, offer"
+                ],
+                "finding": t.get("finding")
+                or t.get("result_summary")
+                or t.get("notes")
+                or "Completed comparison available by cutoff.",
             }
         )
+        if len(out) >= 3:
+            break
     return out
 
 
 def build_creative(ds: Dataset, req: Request, candidates: list[Candidate]) -> list[dict]:
-    """Lightweight creative hint from video segments when available."""
     recs = []
-    for c in candidates[:3]:
-        # Find any delivery for this ad to look up segments
+    for c in candidates:
+        if c.meets_limit is False:
+            continue
         segs = ds.get_video_segments()
         for s in segs:
-            if str(s.get("ad_id")) == c.ad_variant_id or True:
-                start = s.get("start_s") or s.get("start") or s.get("t0")
-                end = s.get("end_s") or s.get("end") or s.get("t1")
-                if start is not None:
-                    recs.append(
-                        {
-                            "ad_variant_id": c.ad_variant_id,
-                            "element": "video segment",
-                            "proposed_change": "Review high-engagement segment for opening or CTA emphasis.",
-                            "reference": f"{start}–{end}" if end is not None else str(start),
-                        }
-                    )
-                    break
+            if str(s.get("ad_id") or "") not in ("", c.ad_variant_id):
+                continue
+            start = s.get("start_s") or s.get("start") or s.get("t0")
+            end = s.get("end_s") or s.get("end") or s.get("t1")
+            if start is None:
+                continue
+            recs.append(
+                {
+                    "ad_variant_id": c.ad_variant_id,
+                    "element": "video segment",
+                    "proposed_change": "Test opening on the high-engagement segment window.",
+                    "reference": f"{start}–{end}" if end is not None else str(start),
+                }
+            )
+            break
         if recs:
             break
-    return recs[:3]
+    return recs[:2]
 
 
 def run_case(ds: Dataset, case_id: str) -> dict[str, Any]:
@@ -185,7 +291,14 @@ def run_case(ds: Dataset, case_id: str) -> dict[str, Any]:
 
     constraints = extract_constraints(req.question)
     max_placements = constraints.get("max_placements")
-    minimize = "net" not in (req.primary_metric or "").lower()
+
+    obj = (req.primary_metric or "").lower()
+    if "net" in obj:
+        minimize = False
+    elif obj in ("max_confirmed_outcomes", "confirmed_outcomes"):
+        minimize = False
+    else:
+        minimize = True
 
     allocations, unallocated, metrics = allocate(
         candidates,
@@ -198,7 +311,10 @@ def run_case(ds: Dataset, case_id: str) -> dict[str, Any]:
     creative = build_creative(ds, req, candidates)
     rationale = write_rationale(req.question, allocations, unallocated, metrics, evidence)
 
-    evidence_refs = [{"source_id": e, "detail": "Used in metric or eligibility check."} for e in evidence[:20]]
+    evidence_refs = [
+        {"source_id": e, "detail": "Used in metric or eligibility check."}
+        for e in evidence[:20]
+    ]
 
     return {
         "case_id": case_id,
@@ -220,7 +336,6 @@ def run_all(ds: Dataset, samples_only: bool = False) -> list[dict[str, Any]]:
         try:
             rows.append(run_case(ds, req.case_id))
         except Exception as e:
-            # Never crash the full run – emit empty safe plan
             rows.append(
                 {
                     "case_id": req.case_id,
