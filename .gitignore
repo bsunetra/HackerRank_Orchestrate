@@ -8,14 +8,21 @@ __pycache__/
 venv/
 .venv/
 .ipynb_checkpoints/
+code/.cache/
 
 # node
 node_modules/
 
-# big / generated files (keep final outputs/ committed)
+# big / generated
 *.bin
 *.pt
 *.safetensors
 data/raw/
 .cache/
 .DS_Store
+
+# challenge local artifacts (do not commit secrets or full dataset)
+dataset/
+log.txt
+output.csv
+*.run1
