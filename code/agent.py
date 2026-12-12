@@ -25,36 +25,70 @@ def _first_id(row: dict, *keys: str) -> str:
     return ""
 
 
+def _event_match(row_event: str, success_event: str) -> bool:
+    if not success_event:
+        return True
+    a = (row_event or "").strip().lower()
+    b = success_event.strip().lower()
+    if not a:
+        return False
+    if a == b:
+        return True
+    # allow soft match on last token / containment for long event names
+    if b in a or a in b:
+        return True
+    at = set(a.replace("-", "_").split("_"))
+    bt = set(b.replace("-", "_").split("_"))
+    if len(bt) >= 2 and bt.issubset(at):
+        return True
+    return False
+
+
 def build_candidates(ds: Dataset, req: Request) -> tuple[list[Candidate], list[str]]:
-    """Join scopes + delivery + outcomes + secondary into ranked candidates."""
     evidence: list[str] = []
     scopes = ds.eligible_scopes(req.case_id)
     candidates: list[Candidate] = []
 
     constraints = extract_constraints(req.question)
-    per_unit = constraints.get("per_unit_values") or {}
+    per_unit = dict(constraints.get("per_unit_values") or {})
     if req.outcome_value_usd is not None:
-        # uniform unit value from request CSV
-        per_unit = dict(per_unit)
         per_unit.setdefault("__default__", req.outcome_value_usd)
+
+    # Preload ad limits for this case's scopes
+    all_limits = ds.get_ad_limits()
 
     for scope in scopes:
         scope_id = _first_id(scope, "scope_id", "id")
-        max_spend = (
-            _num(scope, "max_spend_usd", "max_spend", "spend_cap", "remaining_cap_usd")
-            or req.remaining_budget_usd
-        )
+        # eligible flag already filtered, but double-check numeric 0
+        elig = scope.get("eligible")
+        if elig is not None and str(elig) in ("0", "false", "False"):
+            continue
+
+        scope_cap = _num(scope, "max_spend_usd", "max_spend", "spend_cap")
+        if scope_cap is None:
+            scope_cap = req.remaining_budget_usd
 
         deliveries = ds.get_delivery(scope_id=scope_id, as_of=req.as_of)
-        if not deliveries:
-            # try without scope filter if schema links differently
-            deliveries = [
-                d
-                for d in ds.get_delivery(as_of=req.as_of)
-                if str(d.get("scope_id") or "") == scope_id
-            ]
 
-        if not deliveries:
+        # Group by ad_id within scope (sum spend / outcomes across deliveries)
+        by_ad: dict[str, dict] = {}
+        for d in deliveries:
+            ad_id = _first_id(d, "ad_id", "ad_variant_id")
+            if not ad_id:
+                continue
+            delivery_id = _first_id(d, "delivery_id", "id")
+            spend = _num(d, "spend_usd", "spend", "cost") or 0.0
+            slot = by_ad.setdefault(
+                ad_id,
+                {"spend": 0.0, "delivery_ids": [], "rows": []},
+            )
+            slot["spend"] += spend
+            if delivery_id:
+                slot["delivery_ids"].append(delivery_id)
+                evidence.append(f"delivery:{delivery_id}")
+            slot["rows"].append(d)
+
+        if not by_ad:
             candidates.append(
                 Candidate(
                     ad_variant_id="unknown",
@@ -68,143 +102,117 @@ def build_candidates(ds: Dataset, req: Request) -> tuple[list[Candidate], list[s
                     secondary_operator=req.secondary_operator,
                     secondary_limit=req.secondary_limit,
                     meets_limit=None,
-                    max_spend=float(max_spend),
+                    max_spend=float(scope_cap),
                 )
             )
             continue
 
-        for d in deliveries:
-            ad_id = _first_id(d, "ad_id", "ad_variant_id")
-            delivery_id = _first_id(d, "delivery_id", "id")
-            spend = _num(d, "spend_usd", "spend", "cost", "amount_usd") or 0.0
-            if delivery_id:
-                evidence.append(f"delivery:{delivery_id}")
+        for ad_id, agg in by_ad.items():
+            spend = agg["spend"]
+            delivery_ids = agg["delivery_ids"]
 
-            outcomes = ds.get_outcomes(
-                as_of=req.as_of, delivery_id=delivery_id or None
-            )
-            if not outcomes and ad_id:
-                outcomes = ds.get_outcomes(
-                    as_of=req.as_of, ad_id=ad_id, scope_id=scope_id or None
-                )
-
-            secondary_rows = ds.get_secondary(
-                as_of=req.as_of,
-                delivery_id=delivery_id or None,
-                metric_name=req.secondary_metric or None,
-            )
-            if not secondary_rows and ad_id:
-                secondary_rows = ds.get_secondary(
-                    as_of=req.as_of,
-                    ad_id=ad_id,
-                    scope_id=scope_id or None,
-                    metric_name=req.secondary_metric or None,
-                )
-
-            confirmed_outcomes = 0.0
+            # Outcomes: only the client's success_event, by delivery_id
+            confirmed = 0.0
             primary_status = "unavailable"
-            for o in outcomes:
-                c = _num(
-                    o,
-                    "confirmed_outcomes",
-                    "outcomes",
-                    "conversions",
-                    "fulfilled_orders",
-                    "success_count",
-                    "qualified_count",
-                    "count",
-                    "n_outcomes",
-                )
-                if c is not None:
-                    confirmed_outcomes += c
+            pending_hint = False
+            for did in delivery_ids:
+                for o in ds.get_outcomes(as_of=req.as_of, delivery_id=did):
+                    if not _event_match(str(o.get("event") or ""), req.success_event):
+                        # funnel events may indicate activity still settling
+                        if str(o.get("stage") or "").lower() == "funnel":
+                            pending_hint = True
+                        continue
+                    c = _num(o, "count", "confirmed_outcomes", "outcomes")
+                    if c is None:
+                        continue
+                    # settles_on after as_of => still pending
+                    settles = o.get("settles_on")
+                    if settles and req.as_of and str(settles) > str(req.as_of):
+                        pending_hint = True
+                        continue
+                    confirmed += c
                     primary_status = "confirmed"
-                    oid = _first_id(o, "report_id", "outcome_report_id", "id")
+                    oid = _first_id(o, "report_id", "id")
                     if oid:
                         evidence.append(f"outcome:{oid}")
 
-            # Pending if spend exists but outcomes not settled
-            if primary_status == "unavailable" and spend > 0:
+            if primary_status != "confirmed" and (spend > 0 or pending_hint):
                 primary_status = "pending"
 
             primary_value: float | None = None
             primary_name = req.primary_metric or "cost_per_outcome"
             unit_val = per_unit.get(ad_id, per_unit.get("__default__"))
 
-            if primary_name in ("net_value",) or (
-                unit_val is not None and "net" in primary_name.lower()
-            ):
-                if confirmed_outcomes > 0 and unit_val is not None:
-                    primary_value = float(unit_val) * confirmed_outcomes - spend
+            if "net" in (primary_name or "").lower():
+                if confirmed > 0 and unit_val is not None:
+                    primary_value = float(unit_val) * confirmed - spend
                     if req.incentive_cost_usd:
-                        primary_value -= float(req.incentive_cost_usd) * confirmed_outcomes
+                        primary_value -= float(req.incentive_cost_usd) * confirmed
                     primary_name = "net_value"
                     primary_status = "confirmed"
             elif primary_name in ("max_confirmed_outcomes", "confirmed_outcomes"):
                 if primary_status == "confirmed":
-                    primary_value = confirmed_outcomes
+                    primary_value = confirmed
             else:
-                # default cost_per_outcome
                 primary_name = "cost_per_outcome"
-                if confirmed_outcomes > 0:
-                    primary_value = spend / confirmed_outcomes
+                if confirmed > 0:
+                    primary_value = spend / confirmed
                     primary_status = "confirmed"
 
-            # Secondary rate
+            # Secondary for this ad/scope via delivery_ids
             sec_val: float | None = None
             sec_status = "unavailable"
-            for s in secondary_rows:
-                rate = _num(
-                    s,
-                    "rate",
-                    "rate_pct",
-                    "value",
-                    "pct",
-                    "uninstall_rate",
-                    "return_rate",
-                    "rejection_rate",
+            num_sum = 0.0
+            den_sum = 0.0
+            for did in delivery_ids:
+                rows = ds.get_secondary(
+                    as_of=req.as_of,
+                    delivery_id=did,
+                    metric_name=req.secondary_metric or None,
                 )
-                if rate is not None:
-                    # if clearly a fraction, scale to percent
-                    sec_val = rate * 100.0 if 0 <= rate <= 1 else rate
-                    sec_status = "confirmed"
-                else:
-                    num = _num(
-                        s,
-                        "numerator",
-                        "uninstalls",
-                        "returns",
-                        "rejections",
-                        "failures",
-                        "count",
-                    )
-                    den = _num(
-                        s,
-                        "denominator",
-                        "installs",
-                        "orders",
-                        "reviewed",
-                        "reviewed_count",
-                        "cohort_size",
-                        "n",
-                    )
-                    if num is not None and den:
-                        sec_val = 100.0 * num / den
-                        sec_status = "confirmed"
-                sid = _first_id(s, "report_id", "secondary_report_id", "id")
-                if sid:
-                    evidence.append(f"secondary:{sid}")
+                for s in rows:
+                    # metric name filter already applied when possible
+                    if req.secondary_metric and str(s.get("metric") or "") not in (
+                        "",
+                        req.secondary_metric,
+                    ):
+                        if str(s.get("metric") or "").lower() != req.secondary_metric.lower():
+                            continue
+                    settles = s.get("settles_on")
+                    if settles and req.as_of and str(settles) > str(req.as_of):
+                        continue
+                    n = _num(s, "numerator")
+                    d = _num(s, "denominator")
+                    if n is not None and d:
+                        num_sum += n
+                        den_sum += d
+                        sid = _first_id(s, "report_id", "id")
+                        if sid:
+                            evidence.append(f"secondary:{sid}")
+            if den_sum > 0:
+                sec_val = 100.0 * num_sum / den_sum
+                sec_status = "confirmed"
 
             meets = meets_secondary(sec_val, req.secondary_operator, req.secondary_limit)
 
-            ad_cap = float(max_spend)
-            for lim in ds.get_ad_limits(ad_id):
-                cap = _num(lim, "max_spend_usd", "max_spend", "cap_usd")
+            # Caps: scope max + matching ad_limits rows
+            ad_cap = float(scope_cap)
+            for lim in all_limits:
+                if str(lim.get("ad_id") or "") != ad_id:
+                    continue
+                if str(lim.get("scope_id") or "") not in ("", scope_id):
+                    continue
+                # effective_on / reported_on cutoff
+                rep = lim.get("reported_on") or lim.get("effective_on")
+                if rep and req.as_of and str(rep) > str(req.as_of):
+                    continue
+                cap = _num(lim, "max_spend_usd", "max_spend")
                 if cap is not None:
                     ad_cap = min(ad_cap, cap)
 
             candidates.append(
                 Candidate(
-                    ad_variant_id=ad_id or "unknown",
+                    ad_variant_id=ad_id,
                     scope_id=scope_id or "unknown",
                     primary_name=primary_name,
                     primary_value=primary_value,
@@ -224,62 +232,69 @@ def build_candidates(ds: Dataset, req: Request) -> tuple[list[Candidate], list[s
 
 
 def build_comparisons(ds: Dataset, req: Request) -> list[dict]:
-    tests = ds.get_ab_tests(as_of=req.as_of, campaign_id=req.campaign_id)
-    out = []
-    seen = set()
+    """Attach A/B tests whose deliveries belong to this case's scopes."""
+    scope_ids = {str(s.get("scope_id")) for s in ds.get_scopes(req.case_id)}
+    deliveries = []
+    for sid in scope_ids:
+        deliveries.extend(ds.get_delivery(scope_id=sid, as_of=req.as_of))
+    delivery_ids = {str(d.get("delivery_id")) for d in deliveries}
+
+    tests = ds.get_ab_tests(as_of=req.as_of)
+    by_cmp: dict[str, list[dict]] = {}
     for t in tests:
-        cid = t.get("comparison_id") or t.get("test_id") or t.get("id")
-        if cid in seen:
+        did = str(t.get("delivery_id") or "")
+        if delivery_ids and did not in delivery_ids:
             continue
-        seen.add(cid)
-        arms = []
-        for k in ("arm_a", "arm_b", "control_arm", "treatment_arm"):
-            if t.get(k):
-                arms.append(str(t[k]))
+        cid = str(t.get("comparison_id") or "")
+        by_cmp.setdefault(cid, []).append(t)
+
+    out = []
+    for cid, arms_rows in list(by_cmp.items())[:5]:
+        arm_ids = sorted({str(r.get("arm_id")) for r in arms_rows if r.get("arm_id")})
+        varied = arms_rows[0].get("changed_element") or "creative difference"
+        held = arms_rows[0].get("held_fixed") or "audience, placement, offer"
         out.append(
             {
                 "status": "analyzed",
                 "comparison_id": cid,
-                "arms": arms,
-                "varied": [t.get("varied") or t.get("hypothesis") or "creative difference"],
-                "held_fixed": [
-                    t.get("held_fixed")
-                    or t.get("controls")
-                    or "audience, placement, offer"
-                ],
-                "finding": t.get("finding")
-                or t.get("result_summary")
-                or t.get("notes")
-                or "Completed comparison available by cutoff.",
+                "arms": arm_ids,
+                "varied": [varied[:240]],
+                "held_fixed": [held[:240]],
+                "finding": "Completed comparison available by cutoff for deliveries in this case.",
             }
         )
-        if len(out) >= 3:
-            break
     return out
 
 
 def build_creative(ds: Dataset, req: Request, candidates: list[Candidate]) -> list[dict]:
     recs = []
-    for c in candidates:
-        if c.meets_limit is False:
-            continue
-        segs = ds.get_video_segments()
-        for s in segs:
-            if str(s.get("ad_id") or "") not in ("", c.ad_variant_id):
+    # Prefer funded-like candidates that pass secondary
+    ordered = sorted(
+        candidates,
+        key=lambda c: (0 if c.meets_limit is True else 1, c.primary_value or 1e18),
+    )
+    for c in ordered:
+        for did_src in c.evidence_ids:
+            if not did_src.startswith("delivery:"):
                 continue
-            start = s.get("start_s") or s.get("start") or s.get("t0")
-            end = s.get("end_s") or s.get("end") or s.get("t1")
-            if start is None:
-                continue
-            recs.append(
-                {
-                    "ad_variant_id": c.ad_variant_id,
-                    "element": "video segment",
-                    "proposed_change": "Test opening on the high-engagement segment window.",
-                    "reference": f"{start}–{end}" if end is not None else str(start),
-                }
-            )
-            break
+            did = did_src.split(":", 1)[1]
+            for s in ds.get_video_segments(delivery_id=did):
+                start_ms = s.get("segment_start_ms")
+                end_ms = s.get("segment_end_ms")
+                if start_ms is None:
+                    continue
+                start_s = float(start_ms) / 1000.0
+                end_s = float(end_ms) / 1000.0 if end_ms is not None else None
+                ref = f"{start_s:.2f}–{end_s:.2f}s" if end_s is not None else f"{start_s:.2f}s"
+                recs.append(
+                    {
+                        "ad_variant_id": c.ad_variant_id,
+                        "element": "video opening",
+                        "proposed_change": "Test an opening cut on the high-retention segment window.",
+                        "reference": ref,
+                    }
+                )
+                break
         if recs:
             break
     return recs[:2]
