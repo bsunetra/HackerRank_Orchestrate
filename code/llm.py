@@ -17,6 +17,57 @@ CACHE_DIR = Path(__file__).resolve().parent / ".cache"
 CACHE_DIR.mkdir(exist_ok=True)
 
 _API_EXHAUSTED = False
+_USAGE_STATS: dict[str, dict[str, int]] = {}
+
+
+def reset_usage_stats() -> None:
+    _USAGE_STATS.clear()
+
+
+def write_usage_report(path: Path, total_requests: int) -> None:
+    total_calls = sum(v["calls"] for v in _USAGE_STATS.values())
+    total_in = sum(v["input_tokens"] for v in _USAGE_STATS.values())
+    total_out = sum(v["output_tokens"] for v in _USAGE_STATS.values())
+    total_tok = total_in + total_out
+    avg_tok = round(total_tok / total_requests, 2) if total_requests else 0.0
+
+    lines = [
+        "# Token usage report",
+        "",
+        "Generated automatically from the run that produced `output.csv`.",
+        "",
+        "## Models",
+        "| Provider | Model | Calls | Input tokens | Output tokens |",
+        "|----------|-------|------:|-------------:|--------------:|",
+    ]
+    if _USAGE_STATS:
+        for model_name, st in sorted(_USAGE_STATS.items()):
+            lines.append(
+                f"| OpenRouter | {model_name} | {st['calls']} | {st['input_tokens']} | {st['output_tokens']} |"
+            )
+    else:
+        lines.append(f"| OpenRouter | {DEFAULT_MODEL} | 0 | 0 | 0 |")
+
+    lines.extend(
+        [
+            "",
+            "## Totals",
+            f"- Requests in run: {total_requests}",
+            f"- LLM calls made (uncached): {total_calls}",
+            f"- Input tokens: {total_in}",
+            f"- Output tokens: {total_out}",
+            f"- Total tokens: {total_tok}",
+            f"- Avg tokens / request: {avg_tok}",
+            "- Estimated cost: $0.00 (free tier)",
+            "- Estimated cost / request: $0.00",
+            "",
+            "## Notes",
+            f"- Mode: {'LLM enabled' if llm_enabled() else 'ORCH_LLM=off (deterministic)'}",
+            "- Caching enabled under `code/.cache/`",
+        ]
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
 # Prefer strong free reasoning model; fall back if rate-limited
 DEFAULT_MODEL = os.environ.get(
@@ -95,6 +146,13 @@ def chat(
                     seed=42,
                 )
                 content = (resp.choices[0].message.content or "").strip()
+                usage = getattr(resp, "usage", None)
+                in_tok = int(getattr(usage, "prompt_tokens", 0) or 0)
+                out_tok = int(getattr(usage, "completion_tokens", 0) or 0)
+                st = _USAGE_STATS.setdefault(m, {"calls": 0, "input_tokens": 0, "output_tokens": 0})
+                st["calls"] += 1
+                st["input_tokens"] += in_tok
+                st["output_tokens"] += out_tok
                 if content:
                     _save_cache(key, content)
                 return content

@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from agent import run_case, run_all  # noqa: E402
+from llm import reset_usage_stats, write_usage_report  # noqa: E402
 from tools import Dataset  # noqa: E402
 
 
@@ -60,6 +61,7 @@ def main() -> None:
     out_path = Path(args.out) if args.out else ROOT / "output.csv"
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
+    reset_usage_stats()
     if args.case:
         rows = [run_case(ds, args.case)]
     elif args.samples:
@@ -78,7 +80,7 @@ def main() -> None:
         "rationale",
     ]
     with open(out_path, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames)
+        w = csv.DictWriter(f, fieldnames=fieldnames, lineterminator="\n")
         w.writeheader()
         for r in rows:
             # Serialize JSON columns
@@ -94,6 +96,7 @@ def main() -> None:
                     row[k] = json.dumps(row[k], ensure_ascii=False)
             w.writerow(row)
 
+    write_usage_report(ROOT / "code" / "evaluation" / "usage_report.md", len(rows))
     print(f"Wrote {len(rows)} plans -> {out_path}")
 
 

@@ -12,9 +12,10 @@ Recommend which ads to fund, in which scopes, and how to split remaining budget 
 
 ## Approach
 1. **Tools** (`code/tools.py`) – read briefs, scopes, delivery, outcomes, secondary reports, A/B tests, video segments. Every performance query filters `reported_on <= as_of`.
-2. **Candidates + allocator** (`code/allocator.py`) – recompute primary/secondary from raw counts; hard-filter options that fail the secondary limit; greedy pack under budget and caps.
-3. **Selective LLM** (`code/llm.py`) – OpenRouter free models, disk cache, hallucination guard (numbers must appear in the question). Off by default if no `OPENROUTER_API_KEY`.
-4. **Evaluator** (`code/evaluation/`) – schema + “no funding of secondary failures” checks; usage report template.
+2. **Comparisons** (`code/agent.py`) – `build_comparisons()` joins `ab_tests` to the case's scope deliveries (filtered by `reported_on <= as_of`) so only relevant, completed A/B arms are attached to `comparisons_json`.
+3. **Candidates + allocator** (`code/allocator.py`) – recompute primary/secondary from raw counts; hard-filter options that fail the secondary limit; greedy pack under budget, shared scope caps, and shared ad caps.
+4. **Selective LLM** (`code/llm.py`) – OpenRouter free models (`temperature=0`, `seed=42`), disk cache, rate-limit circuit breaker, and hallucination guard (numbers must appear in the question). Cost is `$0.00` on free tier; nondeterminism is minimized via `seed=42`, disk caching, and deterministic allocation.
+5. **Evaluator** (`code/evaluation/main.py`) – checks JSON schema, non-negative allocations, and verifies no funded `(ad_variant_id, scope_id)` fails its secondary limit, writing one verdict per case to `code/evaluation/evaluation.md` alongside `code/evaluation/usage_report.md`.
 
 ## How to run
 ```bash
