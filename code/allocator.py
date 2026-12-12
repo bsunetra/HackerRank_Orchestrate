@@ -22,6 +22,8 @@ class Candidate:
     secondary_limit: float
     meets_limit: Optional[bool]
     max_spend: float
+    scope_max_spend: Optional[float] = None
+    efficiency: Optional[float] = None
     evidence_ids: list[str] = field(default_factory=list)
     notes: str = ""
 
@@ -44,10 +46,12 @@ def meets_secondary(value: Optional[float], op: str, limit: float) -> Optional[b
 
 
 def rank_key(c: Candidate, minimize: bool = True) -> tuple:
-    """Lower is better. Prefer better primary among fundable options."""
-    val = c.primary_value if c.primary_value is not None else (1e18 if minimize else -1e18)
+    """Lower is better. Prefer better primary (or efficiency when maximizing) among fundable options."""
     if minimize:
+        val = c.primary_value if c.primary_value is not None else 1e18
         return (val, c.ad_variant_id, c.scope_id)
+    eff = c.efficiency if c.efficiency is not None else c.primary_value
+    val = eff if eff is not None else -1e18
     return (-val, c.ad_variant_id, c.scope_id)
 
 
@@ -99,6 +103,13 @@ def allocate(
     allocations: list[dict] = []
     metrics: list[dict] = []
     remaining = float(budget)
+    scope_remaining: dict[str, float] = {}
+    for c in fundable:
+        if c.scope_max_spend is not None:
+            scope_remaining[c.scope_id] = min(
+                scope_remaining.get(c.scope_id, float(c.scope_max_spend)),
+                float(c.scope_max_spend),
+            )
     used = 0
 
     for c in fundable:
@@ -106,7 +117,8 @@ def allocate(
             break
         if max_placements is not None and used >= max_placements:
             break
-        spend = min(remaining, max(0.0, float(c.max_spend)))
+        s_rem = scope_remaining.get(c.scope_id, remaining)
+        spend = min(remaining, s_rem, max(0.0, float(c.max_spend)))
         if spend <= 0:
             continue
         allocations.append(
@@ -118,6 +130,8 @@ def allocate(
         )
         metrics.append(_metric_row(c))
         remaining -= spend
+        if c.scope_id in scope_remaining:
+            scope_remaining[c.scope_id] -= spend
         used += 1
 
     seen = {(m["ad_variant_id"], m["scope"]["scope_id"]) for m in metrics}

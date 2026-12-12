@@ -39,11 +39,14 @@ def check_row(r: dict) -> tuple[str, str]:
         if float(a.get("allocation_usd") or 0) < 0:
             return "FAIL", "negative allocation"
 
+    funded_keys = {
+        (a.get("ad_variant_id"), (a.get("scope") or {}).get("scope_id"))
+        for a in allocs
+    }
     for m in metrics:
         sec = m.get("secondary") or {}
-        if sec.get("meets_limit") is False and any(
-            a.get("ad_variant_id") == m.get("ad_variant_id") for a in allocs
-        ):
+        key = (m.get("ad_variant_id"), (m.get("scope") or {}).get("scope_id"))
+        if sec.get("meets_limit") is False and key in funded_keys:
             return "FAIL", "funded option that fails secondary limit"
 
     return "PASS", "schema + secondary gate ok"

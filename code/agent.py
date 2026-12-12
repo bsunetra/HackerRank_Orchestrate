@@ -140,6 +140,7 @@ def build_candidates(ds: Dataset, req: Request) -> tuple[list[Candidate], list[s
                 primary_status = "pending"
 
             primary_value: float | None = None
+            efficiency: float | None = None
             primary_name = req.primary_metric or "cost_per_outcome"
             unit_val = per_unit.get(ad_id, per_unit.get("__default__"))
 
@@ -150,9 +151,13 @@ def build_candidates(ds: Dataset, req: Request) -> tuple[list[Candidate], list[s
                         primary_value -= float(req.incentive_cost_usd) * confirmed
                     primary_name = "net_value"
                     primary_status = "confirmed"
+                    if spend > 0:
+                        efficiency = primary_value / spend
             elif primary_name in ("max_confirmed_outcomes", "confirmed_outcomes"):
                 if primary_status == "confirmed":
                     primary_value = confirmed
+                    if spend > 0:
+                        efficiency = confirmed / spend
             else:
                 primary_name = "cost_per_outcome"
                 if confirmed > 0:
@@ -224,6 +229,8 @@ def build_candidates(ds: Dataset, req: Request) -> tuple[list[Candidate], list[s
                     secondary_limit=req.secondary_limit,
                     meets_limit=meets,
                     max_spend=ad_cap,
+                    scope_max_spend=float(scope_cap),
+                    efficiency=efficiency,
                     evidence_ids=[e for e in evidence if e],
                 )
             )
