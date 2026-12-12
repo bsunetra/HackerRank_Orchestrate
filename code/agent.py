@@ -44,12 +44,16 @@ def _event_match(row_event: str, success_event: str) -> bool:
     return False
 
 
-def build_candidates(ds: Dataset, req: Request) -> tuple[list[Candidate], list[str]]:
+def build_candidates(
+    ds: Dataset, req: Request, constraints: dict[str, Any] | None = None
+) -> tuple[list[Candidate], list[str]]:
     evidence: list[str] = []
     scopes = ds.eligible_scopes(req.case_id)
     candidates: list[Candidate] = []
 
-    constraints = extract_constraints(req.question)
+    if constraints is None:
+        constraints = extract_constraints(req.question, as_of=req.as_of)
+    min_outcomes = constraints.get("min_outcomes")
     per_unit = dict(constraints.get("per_unit_values") or {})
     if req.outcome_value_usd is not None:
         per_unit.setdefault("__default__", req.outcome_value_usd)
@@ -111,16 +115,20 @@ def build_candidates(ds: Dataset, req: Request) -> tuple[list[Candidate], list[s
             spend = agg["spend"]
             delivery_ids = agg["delivery_ids"]
 
-            # Outcomes: only the client's success_event, by delivery_id
+            # Outcomes: only the client's success_event, latest signed snapshot per (delivery_id, event)
             confirmed = 0.0
             primary_status = "unavailable"
             pending_hint = False
             for did in delivery_ids:
+                latest_by_event: dict[str, tuple[tuple[str, str], float, str]] = {}
                 for o in ds.get_outcomes(as_of=req.as_of, delivery_id=did):
                     if not _event_match(str(o.get("event") or ""), req.success_event):
                         # funnel events may indicate activity still settling
                         if str(o.get("stage") or "").lower() == "funnel":
                             pending_hint = True
+                        continue
+                    mdef = str(o.get("measurement_definition") or "").lower()
+                    if "operational dashboard export" in mdef:
                         continue
                     c = _num(o, "count", "confirmed_outcomes", "outcomes")
                     if c is None:
@@ -130,14 +138,21 @@ def build_candidates(ds: Dataset, req: Request) -> tuple[list[Candidate], list[s
                     if settles and req.as_of and str(settles) > str(req.as_of):
                         pending_hint = True
                         continue
+                    ev_key = str(o.get("event") or "").strip().lower()
+                    rep_key = (str(o.get("reported_on") or ""), _first_id(o, "report_id", "id"))
+                    prev = latest_by_event.get(ev_key)
+                    if prev is None or rep_key >= prev[0]:
+                        latest_by_event[ev_key] = (rep_key, c, rep_key[1])
+                for _, c, oid in latest_by_event.values():
                     confirmed += c
                     primary_status = "confirmed"
-                    oid = _first_id(o, "report_id", "id")
                     if oid:
                         evidence.append(f"outcome:{oid}")
 
             if primary_status != "confirmed" and (spend > 0 or pending_hint):
                 primary_status = "pending"
+            elif min_outcomes is not None and confirmed < float(min_outcomes):
+                primary_status = "unproven"
 
             primary_value: float | None = None
             efficiency: float | None = None
@@ -150,9 +165,9 @@ def build_candidates(ds: Dataset, req: Request) -> tuple[list[Candidate], list[s
                     if req.incentive_cost_usd:
                         primary_value -= float(req.incentive_cost_usd) * confirmed
                     primary_name = "net_value"
-                    primary_status = "confirmed"
-                    if spend > 0:
-                        efficiency = primary_value / spend
+                    if primary_status == "confirmed":
+                        if spend > 0:
+                            efficiency = primary_value / spend
             elif primary_name in ("max_confirmed_outcomes", "confirmed_outcomes"):
                 if primary_status == "confirmed":
                     primary_value = confirmed
@@ -162,9 +177,10 @@ def build_candidates(ds: Dataset, req: Request) -> tuple[list[Candidate], list[s
                 primary_name = "cost_per_outcome"
                 if confirmed > 0:
                     primary_value = spend / confirmed
-                    primary_status = "confirmed"
+                    if primary_status not in ("unproven",):
+                        primary_status = "confirmed"
 
-            # Secondary for this ad/scope via delivery_ids
+            # Secondary for this ad/scope via delivery_ids (latest settled snapshot per delivery+metric)
             sec_val: float | None = None
             sec_status = "unavailable"
             num_sum = 0.0
@@ -175,8 +191,8 @@ def build_candidates(ds: Dataset, req: Request) -> tuple[list[Candidate], list[s
                     delivery_id=did,
                     metric_name=req.secondary_metric or None,
                 )
+                latest_sec: dict[str, tuple[tuple[str, str], float, float, str]] = {}
                 for s in rows:
-                    # metric name filter already applied when possible
                     if req.secondary_metric and str(s.get("metric") or "") not in (
                         "",
                         req.secondary_metric,
@@ -189,31 +205,45 @@ def build_candidates(ds: Dataset, req: Request) -> tuple[list[Candidate], list[s
                     n = _num(s, "numerator")
                     d = _num(s, "denominator")
                     if n is not None and d:
-                        num_sum += n
-                        den_sum += d
-                        sid = _first_id(s, "report_id", "id")
-                        if sid:
-                            evidence.append(f"secondary:{sid}")
+                        m_key = str(s.get("metric") or "").lower()
+                        rep_key = (str(s.get("reported_on") or ""), _first_id(s, "report_id", "id"))
+                        prev = latest_sec.get(m_key)
+                        if prev is None or rep_key >= prev[0]:
+                            latest_sec[m_key] = (rep_key, n, d, rep_key[1])
+                for _, n, d, sid in latest_sec.values():
+                    num_sum += n
+                    den_sum += d
+                    if sid:
+                        evidence.append(f"secondary:{sid}")
             if den_sum > 0:
                 sec_val = 100.0 * num_sum / den_sum
                 sec_status = "confirmed"
 
             meets = meets_secondary(sec_val, req.secondary_operator, req.secondary_limit)
 
-            # Caps: scope max + matching ad_limits rows
+            # Caps: scope max + latest effective ad_limits row per (scope_id, ad_id)
             ad_cap = float(scope_cap)
+            best_lim_key: tuple[str, str, str] | None = None
+            best_lim_cap: float | None = None
             for lim in all_limits:
                 if str(lim.get("ad_id") or "") != ad_id:
                     continue
                 if str(lim.get("scope_id") or "") not in ("", scope_id):
                     continue
-                # effective_on / reported_on cutoff
-                rep = lim.get("reported_on") or lim.get("effective_on")
-                if rep and req.as_of and str(rep) > str(req.as_of):
+                rep = str(lim.get("reported_on") or "")
+                eff = str(lim.get("effective_on") or "")
+                if rep and req.as_of and rep > str(req.as_of):
+                    continue
+                if eff and req.as_of and eff > str(req.as_of):
                     continue
                 cap = _num(lim, "max_spend_usd", "max_spend")
                 if cap is not None:
-                    ad_cap = min(ad_cap, cap)
+                    lim_key = (eff, rep, _first_id(lim, "limit_id", "id"))
+                    if best_lim_key is None or lim_key >= best_lim_key:
+                        best_lim_key = lim_key
+                        best_lim_cap = cap
+            if best_lim_cap is not None:
+                ad_cap = min(ad_cap, best_lim_cap)
 
             candidates.append(
                 Candidate(
@@ -309,9 +339,9 @@ def build_creative(ds: Dataset, req: Request, candidates: list[Candidate]) -> li
 
 def run_case(ds: Dataset, case_id: str) -> dict[str, Any]:
     req = ds.get_request(case_id)
-    candidates, evidence = build_candidates(ds, req)
+    constraints = extract_constraints(req.question, as_of=req.as_of)
+    candidates, evidence = build_candidates(ds, req, constraints=constraints)
 
-    constraints = extract_constraints(req.question)
     max_placements = constraints.get("max_placements")
 
     obj = (req.primary_metric or "").lower()
@@ -327,6 +357,8 @@ def run_case(ds: Dataset, case_id: str) -> dict[str, Any]:
         budget=req.remaining_budget_usd,
         minimize_primary=minimize,
         max_placements=int(max_placements) if max_placements else None,
+        shared_ad_caps=constraints.get("shared_ad_caps"),
+        require_positive_primary=bool(constraints.get("require_positive_primary")),
     )
 
     comparisons = build_comparisons(ds, req)

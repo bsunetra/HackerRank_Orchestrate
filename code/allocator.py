@@ -45,12 +45,12 @@ def meets_secondary(value: Optional[float], op: str, limit: float) -> Optional[b
     return None
 
 
-def rank_key(c: Candidate, minimize: bool = True) -> tuple:
-    """Lower is better. Prefer better primary (or efficiency when maximizing) among fundable options."""
+def rank_key(c: Candidate, minimize: bool = True, use_efficiency: bool = True) -> tuple:
+    """Lower is better. Prefer better primary (or efficiency when splitting budget) among fundable options."""
     if minimize:
         val = c.primary_value if c.primary_value is not None else 1e18
         return (val, c.ad_variant_id, c.scope_id)
-    eff = c.efficiency if c.efficiency is not None else c.primary_value
+    eff = c.efficiency if (use_efficiency and c.efficiency is not None) else c.primary_value
     val = eff if eff is not None else -1e18
     return (-val, c.ad_variant_id, c.scope_id)
 
@@ -82,6 +82,8 @@ def allocate(
     budget: float,
     minimize_primary: bool = True,
     max_placements: Optional[int] = None,
+    shared_ad_caps: Optional[list[dict]] = None,
+    require_positive_primary: bool = False,
 ) -> tuple[list[dict], float, list[dict]]:
     """Greedy pack by rank.
 
@@ -97,8 +99,10 @@ def allocate(
         and c.primary_status == "confirmed"
         and c.primary_value is not None
         and c.max_spend > 0
+        and (not require_positive_primary or c.primary_value > 0)
     ]
-    fundable.sort(key=lambda c: rank_key(c, minimize=minimize_primary))
+    use_eff = max_placements != 1
+    fundable.sort(key=lambda c: rank_key(c, minimize=minimize_primary, use_efficiency=use_eff))
 
     allocations: list[dict] = []
     metrics: list[dict] = []
@@ -110,6 +114,12 @@ def allocate(
                 scope_remaining.get(c.scope_id, float(c.scope_max_spend)),
                 float(c.scope_max_spend),
             )
+    shared_groups: list[tuple[set[str], float]] = []
+    for g in shared_ad_caps or []:
+        ads_set = set(g.get("ads") or [])
+        cap_val = g.get("cap")
+        if ads_set and cap_val is not None:
+            shared_groups.append((ads_set, float(cap_val)))
     used = 0
 
     for c in fundable:
@@ -118,7 +128,11 @@ def allocate(
         if max_placements is not None and used >= max_placements:
             break
         s_rem = scope_remaining.get(c.scope_id, remaining)
-        spend = min(remaining, s_rem, max(0.0, float(c.max_spend)))
+        shared_rem = remaining
+        for ads_set, g_rem in shared_groups:
+            if c.ad_variant_id in ads_set:
+                shared_rem = min(shared_rem, g_rem)
+        spend = min(remaining, s_rem, shared_rem, max(0.0, float(c.max_spend)))
         if spend <= 0:
             continue
         allocations.append(
@@ -132,6 +146,9 @@ def allocate(
         remaining -= spend
         if c.scope_id in scope_remaining:
             scope_remaining[c.scope_id] -= spend
+        for idx, (ads_set, g_rem) in enumerate(shared_groups):
+            if c.ad_variant_id in ads_set:
+                shared_groups[idx] = (ads_set, g_rem - spend)
         used += 1
 
     seen = {(m["ad_variant_id"], m["scope"]["scope_id"]) for m in metrics}

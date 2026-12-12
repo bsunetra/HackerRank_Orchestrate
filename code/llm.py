@@ -9,11 +9,14 @@ import hashlib
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any, Optional
 
 CACHE_DIR = Path(__file__).resolve().parent / ".cache"
 CACHE_DIR.mkdir(exist_ok=True)
+
+_API_EXHAUSTED = False
 
 # Prefer strong free reasoning model; fall back if rate-limited
 DEFAULT_MODEL = os.environ.get(
@@ -55,6 +58,7 @@ def chat(
     temperature: float = 0.0,
     max_tokens: int = 800,
 ) -> str:
+    global _API_EXHAUSTED
     if not llm_enabled():
         return ""
 
@@ -64,35 +68,50 @@ def chat(
     if cached is not None:
         return cached
 
+    if _API_EXHAUSTED:
+        return ""
+
     try:
         from openai import OpenAI
-    except ImportError as e:
-        raise RuntimeError("pip install openai") from e
+    except ImportError:
+        return ""
 
     client = OpenAI(
         base_url="https://openrouter.ai/api/v1",
         api_key=os.environ["OPENROUTER_API_KEY"],
+        timeout=20.0,
     )
 
     models_to_try = [model] + [m for m in FALLBACK_MODELS if m != model]
-    last_err: Exception | None = None
+    auth_or_quota_errors = 0
     for m in models_to_try:
-        try:
-            resp = client.chat.completions.create(
-                model=m,
-                messages=messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                seed=42,
-            )
-            content = (resp.choices[0].message.content or "").strip()
-            _save_cache(key, content)
-            return content
-        except Exception as e:  # rate limit / model offline
-            last_err = e
-            continue
-    if last_err:
-        raise last_err
+        for attempt in range(2):
+            try:
+                resp = client.chat.completions.create(
+                    model=m,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    seed=42,
+                )
+                content = (resp.choices[0].message.content or "").strip()
+                if content:
+                    _save_cache(key, content)
+                return content
+            except Exception as e:
+                msg = str(e).lower()
+                if "401" in msg or "402" in msg or "insufficient" in msg:
+                    auth_or_quota_errors += 1
+                    break
+                if "429" in msg or "rate" in msg:
+                    if attempt == 0:
+                        time.sleep(1.0)
+                        continue
+                    auth_or_quota_errors += 1
+                    break
+                break
+    if auth_or_quota_errors >= len(models_to_try):
+        _API_EXHAUSTED = True
     return ""
 
 
@@ -107,10 +126,56 @@ def needs_constraint_extraction(question: str) -> bool:
     return bool(CONSTRAINT_CUES.search(question or ""))
 
 
-def extract_constraints(question: str) -> dict[str, Any]:
-    """Ask the model for structured constraints; validate numbers appear in text."""
+def _deterministic_constraints(question: str, as_of: str = "") -> dict[str, Any]:
+    """Extract hard numeric constraints directly from structured request phrasing."""
+    q = question or ""
+    out: dict[str, Any] = {}
+
+    # 1. Per-unit contribution terms: "$22 per qualifying unit for ad_09 and $25 for ad_11"
+    puv: dict[str, float] = {}
+    for m in re.finditer(r"\$(\d+(?:\.\d+)?)\s+(?:per\s+qualifying\s+unit\s+)?for\s+(ad_\d+)", q, re.I):
+        puv[m.group(2)] = float(m.group(1))
+    if puv:
+        out["per_unit_values"] = puv
+
+    # 2. Minimum confirmed outcomes threshold: "Require at least 9 confirmed outcomes"
+    m_min = re.search(r"Require\s+at\s+least\s+(\d+)\s+confirmed\s+outcomes", q, re.I)
+    if m_min:
+        out["min_outcomes"] = int(m_min.group(1))
+
+    # 3. Single-placement / at-most-one block
+    if re.search(
+        r"(?:Book\s+at\s+most\s+one\s+complete\s+block|reservations\s+are\s+full-budget\s+alternatives|Use\s+at\s+most\s+one)",
+        q,
+        re.I,
+    ):
+        out["max_placements"] = 1
+
+    # 4. Shared ad cap: "The shared cap covers ad_135 and ad_136 together. ... effective on YYYY-MM-DD is/was $110."
+    m_cov = re.search(r"shared\s+cap\s+covers\s+((?:ad_\d+(?:\s*(?:,|and)\s*)?)+)\s+together", q, re.I)
+    if m_cov:
+        ads = re.findall(r"ad_\d+", m_cov.group(1), re.I)
+        caps = re.findall(
+            r"shared\s+cap\s+published\s+and\s+effective\s+on\s+(\d{4}-\d{2}-\d{2})\s+(?:is|was)\s+\$(\d+(?:\.\d+)?)",
+            q,
+            re.I,
+        )
+        valid_caps = [(d, float(v)) for d, v in caps if not as_of or d <= as_of]
+        if ads and valid_caps:
+            valid_caps.sort(key=lambda x: x[0])
+            out["shared_ad_caps"] = [{"ads": ads, "cap": valid_caps[-1][1]}]
+
+    if re.search(r"leave\s+the\s+budget\s+unallocated\s+if\s+neither\s+offers\s+positive\s+net\s+value", q, re.I):
+        out["require_positive_primary"] = True
+
+    return out
+
+
+def extract_constraints(question: str, as_of: str = "") -> dict[str, Any]:
+    """Extract constraints deterministically first, then enrich with LLM when enabled."""
+    base = _deterministic_constraints(question, as_of=as_of)
     if not needs_constraint_extraction(question) or not llm_enabled():
-        return {}
+        return base
 
     prompt = (
         "Extract marketing budget constraints from the client request.\n"
@@ -129,12 +194,19 @@ def extract_constraints(question: str) -> dict[str, Any]:
         ],
         max_tokens=400,
     )
-    # Strip markdown fences if present
+    if not raw:
+        return base
+    # Strip markdown fences and extract first JSON object if wrapped in prose
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I | re.M)
+    m = re.search(r"\{.*\}", raw, flags=re.S)
+    if m:
+        raw = m.group(0)
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
-        return {}
+        return base
+    if not isinstance(data, dict):
+        return base
 
     # Hallucination guard: every numeric value must appear as a substring
     def present(n: Any) -> bool:
@@ -143,14 +215,23 @@ def extract_constraints(question: str) -> dict[str, Any]:
         s = str(n)
         return s in question or s.replace(".0", "") in question
 
-    cleaned: dict[str, Any] = {}
+    cleaned: dict[str, Any] = dict(base)
     if isinstance(data.get("per_unit_values"), dict):
-        cleaned["per_unit_values"] = {
-            k: v for k, v in data["per_unit_values"].items() if present(v)
-        }
+        puv: dict[str, float] = dict(cleaned.get("per_unit_values") or {})
+        for k, v in data["per_unit_values"].items():
+            if present(v) and str(k) not in puv:
+                try:
+                    puv[str(k)] = float(v)
+                except (TypeError, ValueError):
+                    pass
+        if puv:
+            cleaned["per_unit_values"] = puv
     for k in ("min_outcomes", "max_placements"):
-        if k in data and present(data[k]):
-            cleaned[k] = data[k]
+        if k not in cleaned and k in data and data[k] is not None and present(data[k]):
+            try:
+                cleaned[k] = int(float(data[k]))
+            except (TypeError, ValueError):
+                pass
     if data.get("notes"):
         cleaned["notes"] = str(data["notes"])[:200]
     return cleaned
@@ -191,9 +272,16 @@ def write_rationale(
 
 def _template_rationale(allocations: list[dict], unallocated: float, metrics: list[dict]) -> str:
     n = len(allocations)
-    parts = [
-        f"Funded {n} placement(s) using confirmed performance available by the decision cutoff."
-    ]
+    if n:
+        funded_desc = ", ".join(
+            f"{a['ad_variant_id']} in {a['scope']['scope_id']} (${a['allocation_usd']:.2f})"
+            for a in allocations[:4]
+        )
+        parts = [
+            f"Funded {n} placement(s) ({funded_desc}) using confirmed performance available by the decision cutoff."
+        ]
+    else:
+        parts = ["Funded 0 placements because no eligible option met all constraints by the decision cutoff."]
     if unallocated > 0:
         parts.append(
             f"Left ${unallocated:.2f} unallocated because remaining options fail the secondary limit,"
