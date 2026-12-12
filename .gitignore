@@ -1,0 +1,21 @@
+# secrets
+.env
+*.key
+
+# python
+__pycache__/
+*.pyc
+venv/
+.venv/
+.ipynb_checkpoints/
+
+# node
+node_modules/
+
+# big / generated files (keep final outputs/ committed)
+*.bin
+*.pt
+*.safetensors
+data/raw/
+.cache/
+.DS_Store
