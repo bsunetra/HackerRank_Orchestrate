@@ -95,18 +95,18 @@ def run_mutation_tests(sample_row: dict) -> tuple[int, int]:
     # 1. Negative allocation
     r1 = dict(sample_row)
     r1["allocations_json"] = json.dumps([{"ad_variant_id": "ad_01", "scope": {"scope_id": "scope_01"}, "allocation_usd": -10.0}])
-    mutations.append(("negative_allocation", r1))
+    mutations.append(("negative_allocation", r1, None))
 
     # 2. Invalid JSON
     r2 = dict(sample_row)
     r2["allocations_json"] = "{broken json"
-    mutations.append(("invalid_json", r2))
+    mutations.append(("invalid_json", r2, None))
 
     # 3. Funded option that fails secondary limit
     r3 = dict(sample_row)
     r3["allocations_json"] = json.dumps([{"ad_variant_id": "ad_bad", "scope": {"scope_id": "scope_bad"}, "allocation_usd": 50.0}])
     r3["decision_metrics_json"] = json.dumps([{"ad_variant_id": "ad_bad", "scope": {"scope_id": "scope_bad"}, "secondary": {"meets_limit": False}}])
-    mutations.append(("funded_secondary_failure", r3))
+    mutations.append(("funded_secondary_failure", r3, None))
 
     # 4. Ungrounded number in rationale
     r4 = dict(sample_row)

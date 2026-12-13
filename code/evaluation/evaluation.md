@@ -4,7 +4,7 @@ Cases: 500
 
 PASS: 500/500
 
-Mutation test: caught 4/4 corruptions
+Mutation test: caught 5/5 corruptions
 
 - **case_36**: PASS — schema + secondary gate + number grounding ok
 - **case_37**: PASS — schema + secondary gate + number grounding ok
