@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -49,7 +50,52 @@ def check_row(r: dict) -> tuple[str, str]:
         if sec.get("meets_limit") is False and key in funded_keys:
             return "FAIL", "funded option that fails secondary limit"
 
-    return "PASS", "schema + secondary gate ok"
+    # Number-grounding check on rationale
+    rationale = r.get("rationale") or ""
+    grounded_blob = " ".join(
+        [
+            r.get("allocations_json") or "",
+            str(r.get("unallocated_budget_usd") or ""),
+            r.get("decision_metrics_json") or "",
+        ]
+    )
+    for num_str in re.findall(r"\b\d+(?:\.\d+)?\b", rationale):
+        # Allow small integer counts (e.g. "Funded 2 placement(s)")
+        if "." not in num_str and int(num_str) <= 20:
+            continue
+        if num_str not in grounded_blob and num_str.rstrip("0").rstrip(".") not in grounded_blob:
+            return "FAIL", f"ungrounded number {num_str} in rationale"
+
+    return "PASS", "schema + secondary gate + number grounding ok"
+
+
+def run_mutation_tests(sample_row: dict) -> tuple[int, int]:
+    """Deliberately corrupt copies of a valid row and verify check_row() catches each."""
+    mutations = []
+
+    # 1. Negative allocation
+    r1 = dict(sample_row)
+    r1["allocations_json"] = json.dumps([{"ad_variant_id": "ad_01", "scope": {"scope_id": "scope_01"}, "allocation_usd": -10.0}])
+    mutations.append(("negative_allocation", r1))
+
+    # 2. Invalid JSON
+    r2 = dict(sample_row)
+    r2["allocations_json"] = "{broken json"
+    mutations.append(("invalid_json", r2))
+
+    # 3. Funded option that fails secondary limit
+    r3 = dict(sample_row)
+    r3["allocations_json"] = json.dumps([{"ad_variant_id": "ad_bad", "scope": {"scope_id": "scope_bad"}, "allocation_usd": 50.0}])
+    r3["decision_metrics_json"] = json.dumps([{"ad_variant_id": "ad_bad", "scope": {"scope_id": "scope_bad"}, "secondary": {"meets_limit": False}}])
+    mutations.append(("funded_secondary_failure", r3))
+
+    # 4. Ungrounded number in rationale
+    r4 = dict(sample_row)
+    r4["rationale"] = "Funded placement with 99999.99 invented ROI."
+    mutations.append(("ungrounded_rationale_number", r4))
+
+    caught = sum(1 for _, mr in mutations if check_row(mr)[0] == "FAIL")
+    return caught, len(mutations)
 
 
 def main() -> None:
@@ -65,6 +111,9 @@ def main() -> None:
             pass_n += 1
         lines.append(f"- **{r.get('case_id')}**: {verdict} — {reason}")
     lines.insert(2, f"PASS: {pass_n}/{len(plans)}\n")
+    if plans:
+        caught, total_mut = run_mutation_tests(plans[0])
+        lines.insert(3, f"Mutation test: caught {caught}/{total_mut} corruptions\n")
     EVAL_MD.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"Wrote {EVAL_MD} ({pass_n}/{len(plans)} PASS)")
 

@@ -161,6 +161,9 @@ def chat(
                 if "401" in msg or "402" in msg or "insufficient" in msg:
                     auth_or_quota_errors += 1
                     break
+                if "free-models-per-day" in msg or "daily" in msg:
+                    _API_EXHAUSTED = True
+                    return ""
                 if "429" in msg or "rate" in msg:
                     if attempt == 0:
                         time.sleep(1.0)
