@@ -25,7 +25,25 @@ def load_plans(path: Path) -> list[dict]:
     return rows
 
 
-def check_row(r: dict) -> tuple[str, str]:
+def load_budgets() -> dict[str, float]:
+    budgets: dict[str, float] = {}
+    for fname in ("sample_marketing_requests.csv", "marketing_requests.csv"):
+        p = ROOT / "dataset" / fname
+        if not p.exists():
+            continue
+        with open(p, encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                cid = r.get("case_id")
+                val = r.get("budget_usd") or r.get("remaining_budget_usd")
+                if cid and val not in (None, ""):
+                    try:
+                        budgets[cid] = float(val)
+                    except ValueError:
+                        pass
+    return budgets
+
+
+def check_row(r: dict, expected_budget: float | None = None) -> tuple[str, str]:
     cid = r.get("case_id", "?")
     try:
         allocs = json.loads(r.get("allocations_json") or "[]")
@@ -35,7 +53,8 @@ def check_row(r: dict) -> tuple[str, str]:
         return "FAIL", f"JSON parse error: {e}"
 
     total = sum(float(a.get("allocation_usd") or 0) for a in allocs) + unalloc
-    # Soft check – we don't always know original budget here
+    if expected_budget is not None and abs(total - expected_budget) > 0.01:
+        return "FAIL", f"budget mismatch: allocated+unallocated={total:.2f} != {expected_budget:.2f}"
     for a in allocs:
         if float(a.get("allocation_usd") or 0) < 0:
             return "FAIL", "negative allocation"
@@ -92,9 +111,14 @@ def run_mutation_tests(sample_row: dict) -> tuple[int, int]:
     # 4. Ungrounded number in rationale
     r4 = dict(sample_row)
     r4["rationale"] = "Funded placement with 99999.99 invented ROI."
-    mutations.append(("ungrounded_rationale_number", r4))
+    mutations.append(("ungrounded_rationale_number", r4, None))
 
-    caught = sum(1 for _, mr in mutations if check_row(mr)[0] == "FAIL")
+    # 5. Budget conservation mismatch
+    r5 = dict(sample_row)
+    r5["unallocated_budget_usd"] = "9999.0"
+    mutations.append(("budget_mismatch", r5, 100.0))
+
+    caught = sum(1 for _, mr, b in mutations if check_row(mr, expected_budget=b)[0] == "FAIL")
     return caught, len(mutations)
 
 
@@ -103,10 +127,11 @@ def main() -> None:
         print(f"Missing {OUT}; run the agent first.")
         sys.exit(1)
     plans = load_plans(OUT)
+    budgets = load_budgets()
     lines = ["# Evaluation\n", f"Cases: {len(plans)}\n"]
     pass_n = 0
     for r in plans:
-        verdict, reason = check_row(r)
+        verdict, reason = check_row(r, expected_budget=budgets.get(r.get("case_id", "")))
         if verdict == "PASS":
             pass_n += 1
         lines.append(f"- **{r.get('case_id')}**: {verdict} — {reason}")
